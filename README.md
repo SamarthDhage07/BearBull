@@ -104,3 +104,52 @@ print(f"Generated {dataset['samples_count']} feature rows for ML training.")
 
 - `Ctrl + K`: Open Command Palette to jump to any screen or trigger instant shocks.
 - `ESC`: Close active modal.
+
+---
+
+## 🗄️ Database Layer (MySQL 8.0+)
+
+BearBull includes an optional, additive MySQL 8.0+ relational DBMS layer controlled by `BEARBULL_DB_ENABLED` (default `false`). When disabled or when MySQL is unreachable, the FastAPI backend and the standalone `frontend/index.html` browser demo continue operating normally (DB endpoints return HTTP `503`).
+
+### Local Setup (Docker or Local MySQL 8.0)
+
+1. Copy `.env.example` to `.env` and set `BEARBULL_DB_ENABLED=true` plus your MySQL credentials (`MYSQL_*` and `JWT_SECRET`).
+2. Start MySQL (with Docker):
+   ```bash
+   docker compose up -d mysql
+   ```
+   *(If using an external or native MySQL 8.0 server with binary logging enabled, ensure `SET PERSIST log_bin_trust_function_creators = 1;` is set by a privileged DBA so stored functions and triggers can be created by the app user.)*
+3. Run migrations (`001`–`007`) and seed master data + demo accounts + 1 year of deterministic daily OHLCV history:
+   ```bash
+   cd backend
+   python -m db.migrate --create-db
+   python -m db.seed
+   ```
+4. Start the backend:
+   ```bash
+   uvicorn api:app --reload --port 8000
+   ```
+
+### Seeded Demo Accounts
+- **Admin**: `admin` / `Admin@12345` (`ADMIN`)
+- **Traders**: `trader1`, `trader2`, `trader3` / `Trader@12345` (`TRADER`, ₹1,00,000 starting wallet bonus)
+
+### Render Deployment Notes
+Render does not provide managed MySQL. To enable the DBMS layer on Render, point `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` (or `DATABASE_URL`) and `JWT_SECRET` in [render.yaml](render.yaml) to an external MySQL 8.0+ provider (with `BEARBULL_DB_ENABLED=true`).
+
+### Running the Test Suite
+Configure `TEST_MYSQL_*` (or `MYSQL_*`) in `.env` pointing to a disposable test database (`TEST_MYSQL_DATABASE=bearbull_test`) and run:
+```bash
+cd backend
+python -m pytest -v
+```
+
+### DBMS Documentation
+- [Architecture Audit](docs/ARCHITECTURE_AUDIT.md)
+- [ER Diagram](docs/ER_DIAGRAM.md)
+- [Normalization & Denormalization](docs/NORMALIZATION.md)
+- [Data Dictionary](docs/DATA_DICTIONARY.md)
+- [Indexing & EXPLAIN Report](docs/INDEXING.md)
+- [DBMS Course Report](docs/DBMS_REPORT.md)
+- [Frontend Test Checklist](docs/FRONTEND_TEST_CHECKLIST.md)
+- [DBMS Changelog](docs/DBMS_CHANGELOG.md)
