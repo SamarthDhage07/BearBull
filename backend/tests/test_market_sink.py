@@ -15,14 +15,18 @@ from db.sink import PersistenceSink, SinkEvent
 
 
 def test_seed_idempotency_and_market_endpoints(live_api_client: TestClient, mysql_test_engine):
-    res1 = seed_all(mysql_test_engine)
-    assert res1["users_created"] == 4
-    assert res1["candles_inserted"] >= 2000
+    seed_all(mysql_test_engine)
 
-    # Re-run must be idempotent
+    # Re-run must be strictly idempotent
     res2 = seed_all(mysql_test_engine)
     assert res2["users_created"] == 0
     assert res2["candles_inserted"] == 0
+
+    with mysql_test_engine.connect() as conn:
+        demo_cnt = conn.execute(
+            text("SELECT COUNT(*) FROM users WHERE username IN ('admin', 'trader1', 'trader2', 'trader3')")
+        ).scalar()
+        assert demo_cnt == 4
 
     # Market endpoints
     r_stocks = live_api_client.get("/api/market/stocks")

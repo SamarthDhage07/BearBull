@@ -869,4 +869,392 @@ BEGIN
      ORDER BY sector_value DESC;
 END$$
 
+DROP PROCEDURE IF EXISTS sp_refresh_agent_leaderboard$$
+CREATE PROCEDURE sp_refresh_agent_leaderboard(IN p_run_id BIGINT UNSIGNED)
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_agent_id BIGINT UNSIGNED;
+    DECLARE v_cash DECIMAL(18,4);
+    DECLARE v_inv DECIMAL(18,4);
+    DECLARE v_equity DECIMAL(18,4);
+    DECLARE v_real DECIMAL(18,4);
+    DECLARE v_unreal DECIMAL(18,4);
+    DECLARE v_final_ts BIGINT;
+
+    DECLARE cur_agents CURSOR FOR
+        SELECT a.agent_id,
+               COALESCE(s.cash, 100000.0000),
+               COALESCE(s.inventory, 0.0000),
+               COALESCE(s.equity, 100000.0000),
+               COALESCE(s.realized_pnl, 0.0000),
+               COALESCE(s.unrealized_pnl, 0.0000)
+          FROM agents a
+          LEFT JOIN agent_pnl_snapshots s
+            ON s.agent_id = a.agent_id
+           AND s.run_id = p_run_id
+           AND s.sim_ts_ns = (
+               SELECT MAX(s2.sim_ts_ns)
+                 FROM agent_pnl_snapshots s2
+                WHERE s2.run_id = p_run_id AND s2.agent_id = a.agent_id
+           )
+         WHERE a.run_id = p_run_id
+         ORDER BY COALESCE(s.equity, 100000.0000) DESC;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    SELECT COALESCE(MAX(sim_ts_ns), 0) + 1000000
+      INTO v_final_ts
+      FROM agent_pnl_snapshots
+     WHERE run_id = p_run_id;
+
+    START TRANSACTION;
+    OPEN cur_agents;
+    read_loop: LOOP
+        FETCH cur_agents INTO v_agent_id, v_cash, v_inv, v_equity, v_real, v_unreal;
+        IF v_done = 1 THEN
+            LEAVE read_loop;
+        END IF;
+
+        INSERT INTO agent_pnl_snapshots (
+            run_id, agent_id, sim_ts_ns, cash, inventory, equity, realized_pnl, unrealized_pnl
+        )
+        VALUES (
+            p_run_id, v_agent_id, v_final_ts, v_cash, v_inv, v_equity, v_real, v_unreal
+        );
+    END LOOP;
+    CLOSE cur_agents;
+    COMMIT;
+
+    SELECT * FROM v_leaderboard_agents WHERE run_id = p_run_id ORDER BY rank_pos ASC;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_stock_analytics$$
+CREATE PROCEDURE sp_stock_analytics(
+    IN p_stock_id BIGINT UNSIGNED,
+    IN p_from_ts DATETIME(6),
+    IN p_to_ts DATETIME(6),
+    IN p_interval_type VARCHAR(8)
+)
+BEGIN
+    DECLARE v_iv VARCHAR(8);
+    SET v_iv = COALESCE(NULLIF(UPPER(TRIM(p_interval_type)), ''), '1D');
+
+    WITH ordered_candles AS (
+        SELECT
+            bucket_start,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            trade_count,
+            LAG(close) OVER (ORDER BY bucket_start ASC) AS prev_close_bar,
+            AVG(close) OVER (
+                ORDER BY bucket_start ASC
+                ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
+            ) AS sma_5,
+            AVG(close) OVER (
+                ORDER BY bucket_start ASC
+                ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+            ) AS sma_20
+        FROM stock_price_history
+        WHERE stock_id = p_stock_id
+          AND interval_type = v_iv
+          AND (p_from_ts IS NULL OR bucket_start >= p_from_ts)
+          AND (p_to_ts IS NULL OR bucket_start <= p_to_ts)
+    ),
+    with_returns AS (
+        SELECT
+            bucket_start,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            trade_count,
+            ROUND(sma_5, 4) AS sma_5,
+            ROUND(sma_20, 4) AS sma_20,
+            CASE
+                WHEN prev_close_bar IS NOT NULL AND prev_close_bar > 0
+                THEN ROUND((close - prev_close_bar) / prev_close_bar, 6)
+                ELSE 0.000000
+            END AS period_return
+        FROM ordered_candles
+    )
+    SELECT
+        bucket_start,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        trade_count,
+        sma_5,
+        sma_20,
+        ROUND(period_return * 100.0, 4) AS return_pct,
+        ROUND(
+            COALESCE(
+                STDDEV_SAMP(period_return) OVER (
+                    ORDER BY bucket_start ASC
+                    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+                ),
+                0.0
+            ) * 100.0,
+            4
+        ) AS rolling_volatility_pct
+    FROM with_returns
+    ORDER BY bucket_start ASC;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_declare_dividend$$
+CREATE PROCEDURE sp_declare_dividend(
+    IN p_stock_id BIGINT UNSIGNED,
+    IN p_amount_per_share DECIMAL(14,4),
+    OUT p_dividend_id BIGINT UNSIGNED
+)
+BEGIN
+    DECLARE v_exists INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    IF p_amount_per_share IS NULL OR p_amount_per_share <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Dividend amount_per_share must be positive';
+    END IF;
+
+    SELECT COUNT(*) INTO v_exists FROM stocks WHERE stock_id = p_stock_id AND is_active = 1;
+    IF v_exists = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Active stock not found for dividend';
+    END IF;
+
+    START TRANSACTION;
+    INSERT INTO dividends (stock_id, amount_per_share, declared_on, status)
+    VALUES (p_stock_id, p_amount_per_share, UTC_DATE(), 'DECLARED');
+    SET p_dividend_id = LAST_INSERT_ID();
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_pay_dividend$$
+CREATE PROCEDURE sp_pay_dividend(IN p_dividend_id BIGINT UNSIGNED)
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_amt_per_share DECIMAL(14,4);
+    DECLARE v_status VARCHAR(16);
+    DECLARE v_wallet_id BIGINT UNSIGNED;
+    DECLARE v_qty DECIMAL(18,4);
+    DECLARE v_balance DECIMAL(18,4);
+    DECLARE v_payout DECIMAL(18,4);
+    DECLARE v_new_balance DECIMAL(18,4);
+    DECLARE v_holders_paid INT UNSIGNED DEFAULT 0;
+    DECLARE v_total_paid DECIMAL(18,4) DEFAULT 0.0000;
+
+    DECLARE cur_holders CURSOR FOR
+        SELECT w.wallet_id, h.quantity
+          FROM holdings h
+          INNER JOIN portfolios p ON p.portfolio_id = h.portfolio_id
+          INNER JOIN wallets w ON w.user_id = p.user_id
+         WHERE h.stock_id = v_stock_id
+           AND h.quantity > 0
+         ORDER BY w.wallet_id ASC;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+    SELECT stock_id, amount_per_share, status
+      INTO v_stock_id, v_amt_per_share, v_status
+      FROM dividends
+     WHERE dividend_id = p_dividend_id
+     FOR UPDATE;
+
+    IF v_stock_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Dividend record not found';
+    END IF;
+    IF v_status <> 'DECLARED' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Dividend has already been paid';
+    END IF;
+
+    OPEN cur_holders;
+    pay_loop: LOOP
+        FETCH cur_holders INTO v_wallet_id, v_qty;
+        IF v_done = 1 THEN
+            LEAVE pay_loop;
+        END IF;
+
+        SET v_payout = ROUND(v_qty * v_amt_per_share, 4);
+        IF v_payout > 0 THEN
+            SELECT balance INTO v_balance FROM wallets WHERE wallet_id = v_wallet_id FOR UPDATE;
+            SET v_new_balance = v_balance + v_payout;
+
+            UPDATE wallets
+               SET balance = v_new_balance
+             WHERE wallet_id = v_wallet_id;
+
+            INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, description)
+            VALUES (
+                v_wallet_id, 'DIVIDEND', v_payout, v_new_balance,
+                CONCAT('Dividend #', p_dividend_id, ' payout for ', v_qty, ' shares')
+            );
+
+            INSERT INTO audit_log (table_name, record_id, action, old_json, new_json)
+            VALUES (
+                'dividends', p_dividend_id, 'UPDATE',
+                JSON_OBJECT('wallet_id', v_wallet_id, 'balance_before', v_balance),
+                JSON_OBJECT('wallet_id', v_wallet_id, 'payout', v_payout, 'balance_after', v_new_balance)
+            );
+
+            SET v_holders_paid = v_holders_paid + 1;
+            SET v_total_paid = v_total_paid + v_payout;
+        END IF;
+    END LOOP;
+    CLOSE cur_holders;
+
+    UPDATE dividends
+       SET status = 'PAID',
+           paid_on = UTC_DATE()
+     WHERE dividend_id = p_dividend_id;
+    COMMIT;
+
+    SELECT p_dividend_id AS dividend_id, v_holders_paid AS holders_paid, v_total_paid AS total_paid;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_end_of_day$$
+CREATE PROCEDURE sp_end_of_day()
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_order_id BIGINT UNSIGNED;
+    DECLARE v_user_id BIGINT UNSIGNED;
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_side VARCHAR(8);
+    DECLARE v_res_amt DECIMAL(18,4);
+    DECLARE v_qty DECIMAL(18,4);
+    DECLARE v_filled DECIMAL(18,4);
+    DECLARE v_wallet_id BIGINT UNSIGNED;
+    DECLARE v_balance DECIMAL(18,4);
+    DECLARE v_port_id BIGINT UNSIGNED;
+    DECLARE v_rel_qty DECIMAL(18,4);
+
+    DECLARE v_snap_port_id BIGINT UNSIGNED;
+    DECLARE v_snap_uid BIGINT UNSIGNED;
+    DECLARE v_cash_val DECIMAL(18,4);
+    DECLARE v_total_val DECIMAL(18,4);
+    DECLARE v_hold_val DECIMAL(18,4);
+    DECLARE v_expired_count INT UNSIGNED DEFAULT 0;
+    DECLARE v_snapshots_count INT UNSIGNED DEFAULT 0;
+
+    DECLARE cur_day_orders CURSOR FOR
+        SELECT order_id, user_id, stock_id, side, reserved_amount, quantity, filled_quantity
+          FROM orders
+         WHERE status IN ('PENDING', 'PARTIAL')
+           AND time_in_force = 'DAY'
+         ORDER BY order_id ASC;
+
+    DECLARE cur_portfolios CURSOR FOR
+        SELECT p.portfolio_id, p.user_id
+          FROM portfolios p
+          INNER JOIN users u ON u.user_id = p.user_id
+         WHERE u.role <> 'AGENT'
+         ORDER BY p.portfolio_id ASC;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    -- Cursor 1: Expire open DAY orders and release reservations
+    SET v_done = 0;
+    OPEN cur_day_orders;
+    exp_loop: LOOP
+        FETCH cur_day_orders INTO v_order_id, v_user_id, v_stock_id, v_side, v_res_amt, v_qty, v_filled;
+        IF v_done = 1 THEN
+            LEAVE exp_loop;
+        END IF;
+
+        SELECT wallet_id, balance INTO v_wallet_id, v_balance
+          FROM wallets WHERE user_id = v_user_id FOR UPDATE;
+
+        IF v_side = 'BUY' AND v_res_amt > 0 THEN
+            UPDATE wallets
+               SET reserved_balance = GREATEST(0.0000, reserved_balance - v_res_amt)
+             WHERE wallet_id = v_wallet_id;
+
+            INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, description)
+            VALUES (
+                v_wallet_id, 'RELEASE', 0.0000, v_balance, v_order_id,
+                CONCAT('EOD expiry release for DAY order #', v_order_id)
+            );
+        ELSEIF v_side = 'SELL' THEN
+            SELECT portfolio_id INTO v_port_id FROM portfolios WHERE user_id = v_user_id LIMIT 1;
+            SET v_rel_qty = LEAST(v_res_amt, GREATEST(0.0000, v_qty - v_filled));
+            IF v_rel_qty > 0 THEN
+                UPDATE holdings
+                   SET reserved_quantity = GREATEST(0.0000, reserved_quantity - v_rel_qty)
+                 WHERE portfolio_id = v_port_id AND stock_id = v_stock_id;
+            END IF;
+        END IF;
+
+        UPDATE orders
+           SET status = 'CANCELLED',
+               reject_reason = 'Expired at End of Day',
+               reserved_amount = 0.0000
+         WHERE order_id = v_order_id;
+
+        SET v_expired_count = v_expired_count + 1;
+    END LOOP;
+    CLOSE cur_day_orders;
+
+    -- Roll daily OHLCV counters on stocks
+    UPDATE stocks
+       SET prev_close = current_price,
+           day_open = current_price,
+           day_high = current_price,
+           day_low = current_price,
+           day_volume = 0.0000;
+
+    -- Cursor 2: Take daily portfolio snapshots using fn_portfolio_value
+    SET v_done = 0;
+    OPEN cur_portfolios;
+    snap_loop: LOOP
+        FETCH cur_portfolios INTO v_snap_port_id, v_snap_uid;
+        IF v_done = 1 THEN
+            LEAVE snap_loop;
+        END IF;
+
+        SELECT COALESCE(balance, 0.0000) INTO v_cash_val
+          FROM wallets WHERE user_id = v_snap_uid LIMIT 1;
+        SET v_total_val = fn_portfolio_value(v_snap_uid);
+        SET v_hold_val = GREATEST(0.0000, v_total_val - v_cash_val);
+
+        INSERT INTO portfolio_snapshots (portfolio_id, snapshot_date, cash_value, holdings_value, total_value)
+        VALUES (v_snap_port_id, UTC_DATE(), v_cash_val, v_hold_val, v_total_val)
+        ON DUPLICATE KEY UPDATE
+            cash_value = VALUES(cash_value),
+            holdings_value = VALUES(holdings_value),
+            total_value = VALUES(total_value);
+
+        SET v_snapshots_count = v_snapshots_count + 1;
+    END LOOP;
+    CLOSE cur_portfolios;
+
+    COMMIT;
+
+    SELECT UTC_DATE() AS eod_date, v_expired_count AS expired_day_orders, v_snapshots_count AS snapshots_taken;
+END$$
+
 DELIMITER ;

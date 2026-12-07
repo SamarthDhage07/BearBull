@@ -232,3 +232,44 @@ FROM trades t
 INNER JOIN stocks s ON s.stock_id = t.stock_id
 INNER JOIN companies c ON c.company_id = s.company_id
 WHERE t.seller_user_id IS NOT NULL;
+
+CREATE OR REPLACE VIEW v_leaderboard_users AS
+SELECT
+    RANK() OVER (ORDER BY (vps.total_equity - 100000.0000) DESC, vps.total_equity DESC) AS rank_pos,
+    vps.user_id,
+    vps.username,
+    vps.wallet_balance,
+    vps.holdings_market_value,
+    vps.total_equity,
+    vps.realized_pnl,
+    vps.unrealized_pnl,
+    vps.total_pnl,
+    ROUND(((vps.total_equity - 100000.0000) / 100000.0000) * 100.0, 4) AS total_return_pct
+FROM v_user_portfolio_summary vps
+WHERE vps.role = 'TRADER';
+
+CREATE OR REPLACE VIEW v_leaderboard_agents AS
+SELECT
+    RANK() OVER (PARTITION BY snap.run_id ORDER BY snap.equity DESC, snap.unrealized_pnl DESC) AS rank_pos,
+    snap.run_id,
+    sr.external_run_id,
+    a.agent_id,
+    a.display_name,
+    atp.name AS archetype,
+    snap.sim_ts_ns,
+    snap.cash,
+    snap.inventory,
+    snap.equity,
+    snap.realized_pnl,
+    snap.unrealized_pnl
+FROM agent_pnl_snapshots snap
+INNER JOIN agents a ON a.agent_id = snap.agent_id
+INNER JOIN agent_types atp ON atp.agent_type_id = a.agent_type_id
+INNER JOIN simulation_runs sr ON sr.run_id = snap.run_id
+INNER JOIN (
+    SELECT run_id, agent_id, MAX(sim_ts_ns) AS max_ts
+    FROM agent_pnl_snapshots
+    GROUP BY run_id, agent_id
+) latest ON latest.run_id = snap.run_id
+        AND latest.agent_id = snap.agent_id
+        AND latest.max_ts = snap.sim_ts_ns;

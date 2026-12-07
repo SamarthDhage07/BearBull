@@ -224,4 +224,21 @@ BEGIN
     );
 END$$
 
+DROP TRIGGER IF EXISTS trg_dividends_after_update$$
+CREATE TRIGGER trg_dividends_after_update
+AFTER UPDATE ON dividends
+FOR EACH ROW
+BEGIN
+    IF OLD.status <> 'PAID' AND NEW.status = 'PAID' THEN
+        INSERT INTO audit_log (table_name, record_id, action, old_json, new_json)
+        VALUES (
+            'dividends',
+            NEW.dividend_id,
+            'UPDATE',
+            JSON_OBJECT('status', OLD.status, 'paid_on', OLD.paid_on),
+            JSON_OBJECT('status', NEW.status, 'paid_on', NEW.paid_on, 'amount_per_share', NEW.amount_per_share)
+        );
+    END IF;
+END$$
+
 DELIMITER ;

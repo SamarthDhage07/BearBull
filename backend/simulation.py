@@ -86,9 +86,15 @@ class Simulation:
         self.event_log: List[dict] = []
         self.causal_dag: List[dict] = []
         self.active_shocks: List[dict] = []
+        self._observers: List[Any] = []
 
         self._build_agents()
         self._seed_book()
+
+    def add_observer(self, observer: Any) -> None:
+        """Registers an optional non-invasive observer (never alters simulation state)."""
+        if observer not in self._observers:
+            self._observers.append(observer)
 
     def _build_agents(self):
         """Builds agents with isolated PRNG substreams to prevent cross-agent confounding."""
@@ -134,6 +140,12 @@ class Simulation:
             self.regime = "Liquidity Crisis"
         elif shock_type == "volatility_spike":
             self.regime = "High Volatility"
+        if self._observers:
+            for obs in self._observers:
+                try:
+                    obs.on_shock(self, shock_type, magnitude, duration_ticks)
+                except Exception:
+                    pass
 
     def _update_regime_and_fundamental(self):
         """Evolves hidden fundamental process via Ornstein-Uhlenbeck drift + shocks."""
@@ -300,6 +312,12 @@ class Simulation:
 
         self.event_log.append(record)
         self.tick += 1
+        if self._observers:
+            for obs in self._observers:
+                try:
+                    obs.on_step(self, record, tick_trades)
+                except Exception:
+                    pass
         return record
 
     def run(self, ticks: Optional[int] = None) -> List[dict]:

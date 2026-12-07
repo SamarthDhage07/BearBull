@@ -105,4 +105,31 @@ BEGIN
     RETURN ROUND(COALESCE(v_pnl, 0.0000), 4);
 END$$
 
+DROP FUNCTION IF EXISTS fn_sma$$
+CREATE FUNCTION fn_sma(
+    p_stock_id BIGINT UNSIGNED,
+    p_n_periods INT UNSIGNED,
+    p_interval_type VARCHAR(8)
+)
+RETURNS DECIMAL(14,4)
+READS SQL DATA
+BEGIN
+    DECLARE v_sma DECIMAL(14,4) DEFAULT 0.0000;
+    DECLARE v_n INT UNSIGNED;
+    SET v_n = GREATEST(1, COALESCE(p_n_periods, 5));
+
+    SELECT ROUND(AVG(t.close), 4)
+      INTO v_sma
+      FROM (
+          SELECT close
+            FROM stock_price_history
+           WHERE stock_id = p_stock_id
+             AND interval_type = COALESCE(NULLIF(UPPER(TRIM(p_interval_type)), ''), '1D')
+           ORDER BY bucket_start DESC
+           LIMIT v_n
+      ) t;
+
+    RETURN COALESCE(v_sma, 0.0000);
+END$$
+
 DELIMITER ;

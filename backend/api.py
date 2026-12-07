@@ -28,6 +28,7 @@ from simulation import Simulation, ExperimentGenome, MonteCarloRunner
 from benchmark import DataStructureBenchmark
 from ml_training import BearBullMarketMakerEnv, LOBFeatureExtractor
 from analytics import SensitivityAnalytics, MicrostructureAnalytics, ExecutionAnalytics
+from db.engine_bridge import engine_bridge
 from db.lifecycle import register_db_layer
 
 app = FastAPI(
@@ -112,6 +113,7 @@ async def create_experiment(input_data: GenomeInput):
     sim = Simulation(genome)
     RUNS[run_id] = sim
     SUBSCRIBERS[run_id] = []
+    engine_bridge.register_run(run_id, sim)
 
     # Launch background tick drive
     task = asyncio.create_task(_drive_simulation(run_id, input_data.tick_interval_ms))
@@ -149,6 +151,7 @@ async def _drive_simulation(run_id: str, interval_ms: int):
                 if ws in SUBSCRIBERS.get(run_id, []):
                     SUBSCRIBERS[run_id].remove(ws)
             await asyncio.sleep(interval_ms / 1000.0)
+        engine_bridge.finalize_run(run_id, sim)
     except asyncio.CancelledError:
         pass
 
@@ -207,6 +210,7 @@ async def run_counterfactual(run_id: str, cf: CounterfactualInput):
     cf_sim = Simulation(new_genome)
     RUNS[cf_run_id] = cf_sim
     SUBSCRIBERS[cf_run_id] = []
+    engine_bridge.register_run(cf_run_id, cf_sim)
     asyncio.create_task(_drive_simulation(cf_run_id, 40))
 
     return {
@@ -292,6 +296,9 @@ async def export_events_jsonl(run_id: str):
     return "\n".join(json.dumps(r) for r in sim.event_log)
 
 
+register_db_layer(app)
+
+
 @app.websocket("/ws/{run_id}")
 async def ws_endpoint(websocket: WebSocket, run_id: str):
     await websocket.accept()
@@ -305,8 +312,6 @@ async def ws_endpoint(websocket: WebSocket, run_id: str):
         if websocket in SUBSCRIBERS.get(run_id, []):
             SUBSCRIBERS[run_id].remove(websocket)
 
-
-register_db_layer(app)
 
 # Mount static frontend files for combined single-service deployment (e.g. Render / Cloud)
 frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
