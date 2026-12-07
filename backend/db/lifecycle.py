@@ -10,7 +10,9 @@ from fastapi import FastAPI
 from db.config import get_settings
 from db.migrate import apply_migrations, ensure_database_exists
 from db.pool import db_manager
+from db.routers.auth import router as auth_router
 from db.routers.ops import router as db_ops_router
+from db.routers.wallet import router as wallet_router
 
 logger = logging.getLogger("bearbull.db.lifecycle")
 
@@ -18,6 +20,8 @@ logger = logging.getLogger("bearbull.db.lifecycle")
 def register_db_layer(app: FastAPI) -> None:
     """Registers DB routers and non-crashing lifespan startup/shutdown hooks."""
     app.include_router(db_ops_router)
+    app.include_router(auth_router)
+    app.include_router(wallet_router)
 
     prev_lifespan = app.router.lifespan_context
 

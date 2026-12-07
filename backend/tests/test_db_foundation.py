@@ -82,11 +82,16 @@ def test_require_db_returns_503_when_mysql_unreachable(monkeypatch):
 
 
 def test_migrations_001_002_apply_and_are_idempotent(mysql_test_engine):
-    applied_first = apply_migrations(mysql_test_engine, max_prefix="002")
-    assert applied_first == ["001_schema.sql", "002_constraints_indexes.sql"]
-
+    apply_migrations(mysql_test_engine, max_prefix="002")
     applied_second = apply_migrations(mysql_test_engine, max_prefix="002")
     assert applied_second == []
+
+    with mysql_test_engine.connect() as conn:
+        migrated = {
+            row[0]
+            for row in conn.execute(text("SELECT filename FROM schema_migrations")).fetchall()
+        }
+        assert {"001_schema.sql", "002_constraints_indexes.sql"}.issubset(migrated)
 
     with mysql_test_engine.connect() as conn:
         tables = {

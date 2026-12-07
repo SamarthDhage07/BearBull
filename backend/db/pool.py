@@ -16,18 +16,25 @@ logger = logging.getLogger("bearbull.db.pool")
 T = TypeVar("T")
 
 try:
+    import pymysql
     from sqlalchemy import create_engine, event, text
     from sqlalchemy.engine import Connection, Engine
-    from sqlalchemy.exc import OperationalError, SQLAlchemyError
+    from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+    DB_ERRORS = (SQLAlchemyError, pymysql.MySQLError)
+    INTEGRITY_ERRORS = (IntegrityError, pymysql.IntegrityError)
     _HAS_SQLALCHEMY = True
 except ImportError:  # pragma: no cover
+    pymysql = None  # type: ignore
     create_engine = None  # type: ignore
     event = None  # type: ignore
     text = None  # type: ignore
     Connection = Any  # type: ignore
     Engine = Any  # type: ignore
+    IntegrityError = Exception  # type: ignore
     OperationalError = Exception  # type: ignore
     SQLAlchemyError = Exception  # type: ignore
+    DB_ERRORS = (Exception,)  # type: ignore
+    INTEGRITY_ERRORS = (Exception,)  # type: ignore
     _HAS_SQLALCHEMY = False
 
 
@@ -188,13 +195,22 @@ def _is_deadlock(exc: BaseException) -> bool:
     return bool(args and args[0] == 1213)
 
 
+def extract_mysql_error(exc: BaseException) -> tuple[int | None, str]:
+    """Extracts (errno, message) from a SQLAlchemy/PyMySQL exception."""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ()) if orig is not None else getattr(exc, "args", ())
+    if len(args) >= 2 and isinstance(args[0], int):
+        return args[0], str(args[1])
+    return None, str(exc)
+
+
 def run_with_deadlock_retry(fn: Callable[[], T], max_retries: int = 1) -> T:
     """Executes `fn` and retries once on MySQL deadlock (error 1213)."""
     attempt = 0
     while True:
         try:
             return fn()
-        except OperationalError as exc:
+        except DB_ERRORS as exc:
             if _is_deadlock(exc) and attempt < max_retries:
                 attempt += 1
                 time.sleep(0.01 * attempt)

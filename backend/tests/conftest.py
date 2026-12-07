@@ -75,3 +75,31 @@ def mysql_test_engine() -> Iterator[Engine]:
         yield eng
     finally:
         eng.dispose()
+
+
+@pytest.fixture
+def live_api_client(mysql_test_engine: Engine, monkeypatch):
+    """FastAPI TestClient wired to the disposable `bearbull_test` database."""
+    from fastapi.testclient import TestClient
+    import api
+    from db.migrate import apply_migrations
+    from db.pool import db_manager
+
+    cfg = _get_test_db_config()
+    monkeypatch.setenv("BEARBULL_DB_ENABLED", "true")
+    monkeypatch.setenv("MYSQL_HOST", cfg["host"])
+    monkeypatch.setenv("MYSQL_PORT", str(cfg["port"]))
+    monkeypatch.setenv("MYSQL_USER", cfg["user"])
+    monkeypatch.setenv("MYSQL_PASSWORD", cfg["password"])
+    monkeypatch.setenv("MYSQL_DATABASE", cfg["database"])
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-key-for-pytest-32chars!")
+    monkeypatch.setenv("BEARBULL_FEED_ENABLED", "false")
+
+    db_manager.dispose()
+    apply_migrations(mysql_test_engine, max_prefix="007")
+
+    with TestClient(api.app) as client:
+        yield client
+
+    db_manager.dispose()
