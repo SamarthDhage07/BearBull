@@ -6,7 +6,7 @@
   "event_log_sha256_no_ts": "cb717c25d297e3786a62d3a125e5aaa4c30280e1832dd08a523d88a6bd5288e2",
   "event_log_len": 500,
   "trade_count": 1550,
-  "agents_count": 69,
+  "agents_count": 74,
   "ws_message_types": [
     "tick"
   ],

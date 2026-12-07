@@ -153,7 +153,7 @@ Saved in [backend/tests/baseline/baseline_snapshot.json](file:///D:/EDI%20PRIJEC
 - `ExperimentGenome(seed=42, ticks=500)` (`genome_hash = "b8e55ff3a96566d0"`):
   - `event_log` length: `500`
   - `trade_count`: `1550`
-  - `agents_count`: `69`
+  - `agents_count`: `74`
   - `SHA-256` of `event_log` (excluding wall-clock `timestamp`): `cb717c25d297e3786a62d3a125e5aaa4c30280e1832dd08a523d88a6bd5288e2`
 - WebSocket message types: `["tick"]`
 - All existing GET routes and HTTP status codes recorded.

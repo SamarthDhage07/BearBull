@@ -28,6 +28,7 @@ from simulation import Simulation, ExperimentGenome, MonteCarloRunner
 from benchmark import DataStructureBenchmark
 from ml_training import BearBullMarketMakerEnv, LOBFeatureExtractor
 from analytics import SensitivityAnalytics, MicrostructureAnalytics, ExecutionAnalytics
+from db.lifecycle import register_db_layer
 
 app = FastAPI(
     title="BearBull Institutional Trading & Simulation API",
@@ -304,6 +305,8 @@ async def ws_endpoint(websocket: WebSocket, run_id: str):
         if websocket in SUBSCRIBERS.get(run_id, []):
             SUBSCRIBERS[run_id].remove(websocket)
 
+
+register_db_layer(app)
 
 # Mount static frontend files for combined single-service deployment (e.g. Render / Cloud)
 frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend"))
