@@ -84,6 +84,84 @@ BEGIN
     );
 END$$
 
+DROP TRIGGER IF EXISTS trg_orders_before_insert$$
+CREATE TRIGGER trg_orders_before_insert
+BEFORE INSERT ON orders
+FOR EACH ROW
+BEGIN
+    DECLARE v_tick_size DECIMAL(14,4);
+    DECLARE v_lot_size INT UNSIGNED;
+    DECLARE v_active TINYINT(1);
+
+    IF NEW.quantity IS NULL OR NEW.quantity <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order quantity must be positive';
+    END IF;
+
+    SELECT tick_size, lot_size, is_active
+      INTO v_tick_size, v_lot_size, v_active
+      FROM stocks
+     WHERE stock_id = NEW.stock_id
+     LIMIT 1;
+
+    IF v_active IS NULL OR v_active = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cannot place order on inactive or missing stock';
+    END IF;
+
+    IF MOD(NEW.quantity, v_lot_size) <> 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order quantity must be a multiple of stock lot_size';
+    END IF;
+
+    IF NEW.order_type = 'LIMIT' THEN
+        IF NEW.limit_price IS NULL OR NEW.limit_price <= 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'LIMIT order requires a positive limit_price';
+        END IF;
+        IF ABS(NEW.limit_price - ROUND(NEW.limit_price / v_tick_size) * v_tick_size) > 0.0001 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Limit price must align with stock tick_size';
+        END IF;
+    END IF;
+END$$
+
+DROP TRIGGER IF EXISTS trg_orders_after_update$$
+CREATE TRIGGER trg_orders_after_update
+AFTER UPDATE ON orders
+FOR EACH ROW
+BEGIN
+    IF NEW.status IN ('FILLED', 'CANCELLED', 'REJECTED') AND NEW.reserved_amount <> 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order reservation must be released when terminal';
+    END IF;
+
+    INSERT INTO audit_log (table_name, record_id, action, old_json, new_json)
+    VALUES (
+        'orders',
+        NEW.order_id,
+        'UPDATE',
+        JSON_OBJECT('status', OLD.status, 'filled_quantity', OLD.filled_quantity, 'reserved_amount', OLD.reserved_amount),
+        JSON_OBJECT('status', NEW.status, 'filled_quantity', NEW.filled_quantity, 'reserved_amount', NEW.reserved_amount)
+    );
+END$$
+
+DROP TRIGGER IF EXISTS trg_trades_after_insert$$
+CREATE TRIGGER trg_trades_after_insert
+AFTER INSERT ON trades
+FOR EACH ROW
+BEGIN
+    DECLARE v_bucket_1m DATETIME(6);
+    DECLARE v_bucket_1d DATETIME(6);
+
+    SET v_bucket_1m = STR_TO_DATE(DATE_FORMAT(NEW.executed_at, '%Y-%m-%d %H:%i:00'), '%Y-%m-%d %H:%i:%s');
+    SET v_bucket_1d = CAST(DATE(NEW.executed_at) AS DATETIME(6));
+
+    UPDATE stocks
+       SET current_price = NEW.price,
+           day_high = GREATEST(day_high, NEW.price),
+           day_low = LEAST(day_low, NEW.price),
+           day_volume = day_volume + NEW.quantity
+     WHERE stock_id = NEW.stock_id;
+
+    CALL sp_upsert_candle(NEW.stock_id, NEW.run_id, '1M', v_bucket_1m, NEW.sim_ts_ns, NEW.price, NEW.price, NEW.price, NEW.price, NEW.quantity, 1);
+    CALL sp_upsert_candle(NEW.stock_id, NEW.run_id, '1D', v_bucket_1d, NEW.sim_ts_ns, NEW.price, NEW.price, NEW.price, NEW.price, NEW.quantity, 1);
+END$$
+
 DROP TRIGGER IF EXISTS trg_stocks_after_update$$
 CREATE TRIGGER trg_stocks_after_update
 AFTER UPDATE ON stocks
@@ -116,6 +194,34 @@ BEGIN
             );
         END IF;
     END IF;
+END$$
+
+DROP TRIGGER IF EXISTS trg_holdings_before_update$$
+CREATE TRIGGER trg_holdings_before_update
+BEFORE UPDATE ON holdings
+FOR EACH ROW
+BEGIN
+    IF NEW.quantity < 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Holding quantity cannot be negative';
+    END IF;
+    IF NEW.reserved_quantity < 0 OR NEW.reserved_quantity > NEW.quantity THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Holding reserved_quantity must be between 0 and quantity';
+    END IF;
+END$$
+
+DROP TRIGGER IF EXISTS trg_holdings_after_update$$
+CREATE TRIGGER trg_holdings_after_update
+AFTER UPDATE ON holdings
+FOR EACH ROW
+BEGIN
+    INSERT INTO audit_log (table_name, record_id, action, old_json, new_json)
+    VALUES (
+        'holdings',
+        NEW.holding_id,
+        'UPDATE',
+        JSON_OBJECT('quantity', OLD.quantity, 'reserved_quantity', OLD.reserved_quantity, 'avg_buy_price', OLD.avg_buy_price, 'realized_pnl', OLD.realized_pnl),
+        JSON_OBJECT('quantity', NEW.quantity, 'reserved_quantity', NEW.reserved_quantity, 'avg_buy_price', NEW.avg_buy_price, 'realized_pnl', NEW.realized_pnl)
+    );
 END$$
 
 DELIMITER ;

@@ -116,3 +116,119 @@ WHERE o.order_type = 'LIMIT'
   AND o.status IN ('PENDING', 'PARTIAL')
   AND (o.quantity - o.filled_quantity) > 0
 GROUP BY o.stock_id, s.ticker, o.side, o.limit_price;
+
+CREATE OR REPLACE VIEW v_portfolio_holdings AS
+SELECT
+    p.portfolio_id,
+    p.user_id,
+    u.username,
+    h.holding_id,
+    h.stock_id,
+    s.ticker,
+    c.name AS company_name,
+    sec.name AS sector_name,
+    h.quantity,
+    h.reserved_quantity,
+    (h.quantity - h.reserved_quantity) AS available_quantity,
+    h.avg_buy_price,
+    s.current_price,
+    ROUND(h.quantity * h.avg_buy_price, 4) AS cost_basis,
+    ROUND(h.quantity * s.current_price, 4) AS market_value,
+    ROUND((s.current_price - h.avg_buy_price) * h.quantity, 4) AS unrealized_pnl,
+    CASE
+        WHEN h.quantity > 0 AND h.avg_buy_price > 0
+        THEN ROUND(((s.current_price - h.avg_buy_price) / h.avg_buy_price) * 100.0, 4)
+        ELSE 0.0000
+    END AS unrealized_pnl_pct,
+    h.realized_pnl,
+    h.updated_at
+FROM holdings h
+INNER JOIN portfolios p ON p.portfolio_id = h.portfolio_id
+INNER JOIN users u ON u.user_id = p.user_id
+INNER JOIN stocks s ON s.stock_id = h.stock_id
+INNER JOIN companies c ON c.company_id = s.company_id
+INNER JOIN sectors sec ON sec.sector_id = c.sector_id
+WHERE h.quantity > 0 OR h.realized_pnl <> 0;
+
+CREATE OR REPLACE VIEW v_user_portfolio_summary AS
+SELECT
+    u.user_id,
+    u.username,
+    u.role,
+    w.balance AS wallet_balance,
+    w.reserved_balance,
+    (w.balance - w.reserved_balance) AS available_balance,
+    COALESCE(SUM(h.quantity * h.avg_buy_price), 0.0000) AS invested_cost,
+    COALESCE(SUM(h.quantity * s.current_price), 0.0000) AS holdings_market_value,
+    ROUND(w.balance + COALESCE(SUM(h.quantity * s.current_price), 0.0000), 4) AS total_equity,
+    COALESCE(SUM(h.realized_pnl), 0.0000) AS realized_pnl,
+    COALESCE(SUM((s.current_price - h.avg_buy_price) * h.quantity), 0.0000) AS unrealized_pnl,
+    ROUND(
+        COALESCE(SUM(h.realized_pnl), 0.0000) + COALESCE(SUM((s.current_price - h.avg_buy_price) * h.quantity), 0.0000),
+        4
+    ) AS total_pnl,
+    CASE
+        WHEN COALESCE(SUM(h.quantity * h.avg_buy_price), 0) > 0
+        THEN ROUND(
+            (COALESCE(SUM((s.current_price - h.avg_buy_price) * h.quantity), 0.0000) / SUM(h.quantity * h.avg_buy_price)) * 100.0,
+            4
+        )
+        ELSE 0.0000
+    END AS holdings_return_pct
+FROM users u
+INNER JOIN wallets w ON w.user_id = u.user_id
+INNER JOIN portfolios p ON p.user_id = u.user_id
+LEFT JOIN holdings h ON h.portfolio_id = p.portfolio_id
+LEFT JOIN stocks s ON s.stock_id = h.stock_id
+GROUP BY u.user_id, u.username, u.role, w.balance, w.reserved_balance;
+
+CREATE OR REPLACE VIEW v_transaction_history AS
+SELECT
+    t.trade_id,
+    t.stock_id,
+    s.ticker,
+    c.name AS company_name,
+    t.run_id,
+    t.buyer_user_id AS user_id,
+    'BUY' AS side,
+    t.buy_order_id AS order_id,
+    t.price,
+    t.quantity,
+    ROUND(t.price * t.quantity, 4) AS notional,
+    t.executed_at,
+    t.sim_ts_ns,
+    SUM(-ROUND(t.price * t.quantity, 4)) OVER (
+        PARTITION BY t.buyer_user_id
+        ORDER BY t.executed_at ASC, t.trade_id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_cash_flow
+FROM trades t
+INNER JOIN stocks s ON s.stock_id = t.stock_id
+INNER JOIN companies c ON c.company_id = s.company_id
+WHERE t.buyer_user_id IS NOT NULL
+
+UNION ALL
+
+SELECT
+    t.trade_id,
+    t.stock_id,
+    s.ticker,
+    c.name AS company_name,
+    t.run_id,
+    t.seller_user_id AS user_id,
+    'SELL' AS side,
+    t.sell_order_id AS order_id,
+    t.price,
+    t.quantity,
+    ROUND(t.price * t.quantity, 4) AS notional,
+    t.executed_at,
+    t.sim_ts_ns,
+    SUM(ROUND(t.price * t.quantity, 4)) OVER (
+        PARTITION BY t.seller_user_id
+        ORDER BY t.executed_at ASC, t.trade_id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_cash_flow
+FROM trades t
+INNER JOIN stocks s ON s.stock_id = t.stock_id
+INNER JOIN companies c ON c.company_id = s.company_id
+WHERE t.seller_user_id IS NOT NULL;

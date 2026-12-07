@@ -1,5 +1,5 @@
 -- 005_procedures.sql
--- Stored procedures for user registration, wallet operations, candles, trading, and analytics
+-- Stored procedures for user registration, wallet operations, candles, orders, trade settlement, and analytics
 
 DELIMITER $$
 
@@ -200,6 +200,673 @@ BEGIN
     CALL sp_upsert_candle(p_stock_id, p_run_id, '1M', v_bucket_1m, p_sim_ts_ns, p_price, p_price, p_price, p_price, v_vol, 1);
     CALL sp_upsert_candle(p_stock_id, p_run_id, '1D', v_bucket_1d, p_sim_ts_ns, p_price, p_price, p_price, p_price, v_vol, 1);
     COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_place_order$$
+CREATE PROCEDURE sp_place_order(
+    IN p_user_id BIGINT UNSIGNED,
+    IN p_stock_id BIGINT UNSIGNED,
+    IN p_side VARCHAR(8),
+    IN p_order_type VARCHAR(8),
+    IN p_tif VARCHAR(8),
+    IN p_qty DECIMAL(18,4),
+    IN p_limit_price DECIMAL(14,4),
+    OUT p_order_id BIGINT UNSIGNED,
+    OUT p_status VARCHAR(16),
+    OUT p_message VARCHAR(255)
+)
+BEGIN
+    DECLARE v_side VARCHAR(8);
+    DECLARE v_type VARCHAR(8);
+    DECLARE v_tif VARCHAR(8);
+    DECLARE v_curr_price DECIMAL(14,4);
+    DECLARE v_stock_active TINYINT(1);
+    DECLARE v_wallet_id BIGINT UNSIGNED;
+    DECLARE v_balance DECIMAL(18,4);
+    DECLARE v_reserved_bal DECIMAL(18,4);
+    DECLARE v_portfolio_id BIGINT UNSIGNED;
+    DECLARE v_hold_qty DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_hold_res DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_buf DECIMAL(10,4) DEFAULT 1.0500;
+    DECLARE v_buf_raw VARCHAR(255);
+    DECLARE v_reserve_amt DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_user_active TINYINT(1);
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    SET v_side = UPPER(TRIM(p_side));
+    SET v_type = UPPER(TRIM(p_order_type));
+    SET v_tif = COALESCE(NULLIF(UPPER(TRIM(p_tif)), ''), 'DAY');
+
+    IF v_side NOT IN ('BUY', 'SELL') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid order side';
+    END IF;
+    IF v_type NOT IN ('MARKET', 'LIMIT') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid order type';
+    END IF;
+    IF v_tif NOT IN ('DAY', 'GTC', 'IOC') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid time in force';
+    END IF;
+    IF p_qty IS NULL OR p_qty <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order quantity must be positive';
+    END IF;
+
+    START TRANSACTION;
+    SELECT is_active INTO v_user_active FROM users WHERE user_id = p_user_id LIMIT 1;
+    IF v_user_active IS NULL OR v_user_active = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'User account is inactive or missing';
+    END IF;
+
+    SELECT current_price, is_active
+      INTO v_curr_price, v_stock_active
+      FROM stocks
+     WHERE stock_id = p_stock_id
+     LIMIT 1;
+    IF v_curr_price IS NULL OR v_stock_active = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Stock is inactive or does not exist';
+    END IF;
+
+    -- Consistent lock order: wallets -> holdings -> orders
+    SELECT wallet_id, balance, reserved_balance
+      INTO v_wallet_id, v_balance, v_reserved_bal
+      FROM wallets
+     WHERE user_id = p_user_id
+     FOR UPDATE;
+
+    IF v_wallet_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Wallet not found for user';
+    END IF;
+
+    IF v_side = 'BUY' THEN
+        IF v_type = 'LIMIT' THEN
+            IF p_limit_price IS NULL OR p_limit_price <= 0 THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'LIMIT order requires positive limit_price';
+            END IF;
+            SET v_reserve_amt = ROUND(p_qty * p_limit_price, 4);
+        ELSE
+            SELECT config_value INTO v_buf_raw
+              FROM app_config
+             WHERE config_key = 'MARKET_ORDER_SLIPPAGE_BUFFER'
+             LIMIT 1;
+            IF v_buf_raw IS NOT NULL THEN
+                SET v_buf = CAST(v_buf_raw AS DECIMAL(10,4));
+            END IF;
+            SET v_reserve_amt = ROUND(p_qty * v_curr_price * v_buf, 4);
+        END IF;
+
+        IF (v_balance - v_reserved_bal) < v_reserve_amt THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Insufficient available balance to place BUY order';
+        END IF;
+
+        UPDATE wallets
+           SET reserved_balance = reserved_balance + v_reserve_amt
+         WHERE wallet_id = v_wallet_id;
+
+        INSERT INTO orders (
+            user_id, stock_id, side, order_type, time_in_force,
+            quantity, limit_price, status, reserved_amount
+        )
+        VALUES (
+            p_user_id, p_stock_id, v_side, v_type, v_tif,
+            p_qty, p_limit_price, 'PENDING', v_reserve_amt
+        );
+        SET p_order_id = LAST_INSERT_ID();
+
+        INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, description)
+        VALUES (
+            v_wallet_id, 'RESERVE', 0.0000, v_balance, p_order_id,
+            CONCAT('Reserved ', v_reserve_amt, ' for BUY order #', p_order_id)
+        );
+    ELSE
+        SELECT portfolio_id INTO v_portfolio_id FROM portfolios WHERE user_id = p_user_id LIMIT 1;
+        IF v_portfolio_id IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Portfolio not found for user';
+        END IF;
+
+        SELECT quantity, reserved_quantity
+          INTO v_hold_qty, v_hold_res
+          FROM holdings
+         WHERE portfolio_id = v_portfolio_id
+           AND stock_id = p_stock_id
+         FOR UPDATE;
+
+        IF v_hold_qty IS NULL OR (v_hold_qty - v_hold_res) < p_qty THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Insufficient available shares to place SELL order';
+        END IF;
+
+        UPDATE holdings
+           SET reserved_quantity = reserved_quantity + p_qty
+         WHERE portfolio_id = v_portfolio_id
+           AND stock_id = p_stock_id;
+
+        INSERT INTO orders (
+            user_id, stock_id, side, order_type, time_in_force,
+            quantity, limit_price, status, reserved_amount
+        )
+        VALUES (
+            p_user_id, p_stock_id, v_side, v_type, v_tif,
+            p_qty, p_limit_price, 'PENDING', p_qty
+        );
+        SET p_order_id = LAST_INSERT_ID();
+    END IF;
+
+    SET p_status = 'PENDING';
+    SET p_message = 'Order placed';
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_cancel_order$$
+CREATE PROCEDURE sp_cancel_order(
+    IN p_user_id BIGINT UNSIGNED,
+    IN p_order_id BIGINT UNSIGNED
+)
+BEGIN
+    DECLARE v_owner_id BIGINT UNSIGNED;
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_side VARCHAR(8);
+    DECLARE v_status VARCHAR(16);
+    DECLARE v_reserved_amt DECIMAL(18,4);
+    DECLARE v_qty DECIMAL(18,4);
+    DECLARE v_filled DECIMAL(18,4);
+    DECLARE v_wallet_id BIGINT UNSIGNED;
+    DECLARE v_balance DECIMAL(18,4);
+    DECLARE v_portfolio_id BIGINT UNSIGNED;
+    DECLARE v_rel_qty DECIMAL(18,4);
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+    SELECT user_id, stock_id, side
+      INTO v_owner_id, v_stock_id, v_side
+      FROM orders
+     WHERE order_id = p_order_id
+     LIMIT 1;
+
+    IF v_owner_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order not found';
+    END IF;
+    IF p_user_id IS NOT NULL AND v_owner_id <> p_user_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Not authorized to cancel this order';
+    END IF;
+
+    -- Consistent lock order: wallets -> holdings -> orders
+    SELECT wallet_id, balance
+      INTO v_wallet_id, v_balance
+      FROM wallets
+     WHERE user_id = v_owner_id
+     FOR UPDATE;
+
+    IF v_side = 'SELL' THEN
+        SELECT portfolio_id INTO v_portfolio_id FROM portfolios WHERE user_id = v_owner_id LIMIT 1;
+        SELECT quantity INTO v_rel_qty
+          FROM holdings
+         WHERE portfolio_id = v_portfolio_id AND stock_id = v_stock_id
+         FOR UPDATE;
+    END IF;
+
+    SELECT status, reserved_amount, quantity, filled_quantity
+      INTO v_status, v_reserved_amt, v_qty, v_filled
+      FROM orders
+     WHERE order_id = p_order_id
+     FOR UPDATE;
+
+    IF v_status NOT IN ('PENDING', 'PARTIAL') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Only PENDING or PARTIAL orders can be cancelled';
+    END IF;
+
+    IF v_side = 'BUY' THEN
+        IF v_reserved_amt > 0 THEN
+            UPDATE wallets
+               SET reserved_balance = GREATEST(0.0000, reserved_balance - v_reserved_amt)
+             WHERE wallet_id = v_wallet_id;
+
+            INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, description)
+            VALUES (
+                v_wallet_id, 'RELEASE', 0.0000, v_balance, p_order_id,
+                CONCAT('Released ', v_reserved_amt, ' on cancel of BUY order #', p_order_id)
+            );
+        END IF;
+    ELSE
+        SET v_rel_qty = LEAST(v_reserved_amt, GREATEST(0.0000, v_qty - v_filled));
+        IF v_rel_qty > 0 THEN
+            UPDATE holdings
+               SET reserved_quantity = GREATEST(0.0000, reserved_quantity - v_rel_qty)
+             WHERE portfolio_id = v_portfolio_id AND stock_id = v_stock_id;
+        END IF;
+    END IF;
+
+    UPDATE orders
+       SET status = 'CANCELLED',
+           reserved_amount = 0.0000
+     WHERE order_id = p_order_id;
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_reject_order$$
+CREATE PROCEDURE sp_reject_order(
+    IN p_order_id BIGINT UNSIGNED,
+    IN p_reason VARCHAR(255)
+)
+BEGIN
+    DECLARE v_owner_id BIGINT UNSIGNED;
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_side VARCHAR(8);
+    DECLARE v_status VARCHAR(16);
+    DECLARE v_reserved_amt DECIMAL(18,4);
+    DECLARE v_qty DECIMAL(18,4);
+    DECLARE v_filled DECIMAL(18,4);
+    DECLARE v_wallet_id BIGINT UNSIGNED;
+    DECLARE v_balance DECIMAL(18,4);
+    DECLARE v_portfolio_id BIGINT UNSIGNED;
+    DECLARE v_rel_qty DECIMAL(18,4);
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+    SELECT user_id, stock_id, side
+      INTO v_owner_id, v_stock_id, v_side
+      FROM orders
+     WHERE order_id = p_order_id
+     LIMIT 1;
+
+    IF v_owner_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order not found';
+    END IF;
+
+    SELECT wallet_id, balance
+      INTO v_wallet_id, v_balance
+      FROM wallets
+     WHERE user_id = v_owner_id
+     FOR UPDATE;
+
+    IF v_side = 'SELL' THEN
+        SELECT portfolio_id INTO v_portfolio_id FROM portfolios WHERE user_id = v_owner_id LIMIT 1;
+        SELECT quantity INTO v_rel_qty
+          FROM holdings
+         WHERE portfolio_id = v_portfolio_id AND stock_id = v_stock_id
+         FOR UPDATE;
+    END IF;
+
+    SELECT status, reserved_amount, quantity, filled_quantity
+      INTO v_status, v_reserved_amt, v_qty, v_filled
+      FROM orders
+     WHERE order_id = p_order_id
+     FOR UPDATE;
+
+    IF v_status NOT IN ('PENDING', 'PARTIAL') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Only PENDING or PARTIAL orders can be rejected';
+    END IF;
+
+    IF v_side = 'BUY' THEN
+        IF v_reserved_amt > 0 THEN
+            UPDATE wallets
+               SET reserved_balance = GREATEST(0.0000, reserved_balance - v_reserved_amt)
+             WHERE wallet_id = v_wallet_id;
+
+            INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, description)
+            VALUES (
+                v_wallet_id, 'RELEASE', 0.0000, v_balance, p_order_id,
+                CONCAT('Released ', v_reserved_amt, ' on reject of BUY order #', p_order_id)
+            );
+        END IF;
+    ELSE
+        SET v_rel_qty = LEAST(v_reserved_amt, GREATEST(0.0000, v_qty - v_filled));
+        IF v_rel_qty > 0 THEN
+            UPDATE holdings
+               SET reserved_quantity = GREATEST(0.0000, reserved_quantity - v_rel_qty)
+             WHERE portfolio_id = v_portfolio_id AND stock_id = v_stock_id;
+        END IF;
+    END IF;
+
+    UPDATE orders
+       SET status = 'REJECTED',
+           reject_reason = COALESCE(p_reason, 'Rejected by engine/risk'),
+           reserved_amount = 0.0000
+     WHERE order_id = p_order_id;
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_execute_trade$$
+CREATE PROCEDURE sp_execute_trade(
+    IN p_buy_order_id BIGINT UNSIGNED,
+    IN p_sell_order_id BIGINT UNSIGNED,
+    IN p_price DECIMAL(14,4),
+    IN p_qty DECIMAL(18,4),
+    IN p_run_id BIGINT UNSIGNED,
+    IN p_sim_ts_ns BIGINT
+)
+BEGIN
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_buy_stock_id BIGINT UNSIGNED;
+    DECLARE v_sell_stock_id BIGINT UNSIGNED;
+    DECLARE v_buyer_uid BIGINT UNSIGNED;
+    DECLARE v_seller_uid BIGINT UNSIGNED;
+    DECLARE v_buy_port_id BIGINT UNSIGNED;
+    DECLARE v_sell_port_id BIGINT UNSIGNED;
+
+    DECLARE v_buy_qty DECIMAL(18,4);
+    DECLARE v_buy_filled DECIMAL(18,4);
+    DECLARE v_buy_avg DECIMAL(14,4);
+    DECLARE v_buy_status VARCHAR(16);
+    DECLARE v_buy_res_amt DECIMAL(18,4);
+
+    DECLARE v_sell_qty DECIMAL(18,4);
+    DECLARE v_sell_filled DECIMAL(18,4);
+    DECLARE v_sell_avg DECIMAL(14,4);
+    DECLARE v_sell_status VARCHAR(16);
+    DECLARE v_sell_res_amt DECIMAL(18,4);
+
+    DECLARE v_buy_wallet_id BIGINT UNSIGNED;
+    DECLARE v_buy_balance DECIMAL(18,4);
+    DECLARE v_buy_reserved DECIMAL(18,4);
+    DECLARE v_sell_wallet_id BIGINT UNSIGNED;
+    DECLARE v_sell_balance DECIMAL(18,4);
+
+    DECLARE v_hold_buy_qty DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_hold_buy_avg DECIMAL(14,4) DEFAULT 0.0000;
+    DECLARE v_hold_sell_qty DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_hold_sell_res DECIMAL(18,4) DEFAULT 0.0000;
+    DECLARE v_hold_sell_avg DECIMAL(14,4) DEFAULT 0.0000;
+
+    DECLARE v_notional DECIMAL(18,4);
+    DECLARE v_trade_id BIGINT UNSIGNED;
+    DECLARE v_new_buy_filled DECIMAL(18,4);
+    DECLARE v_new_buy_avg DECIMAL(14,4);
+    DECLARE v_new_buy_status VARCHAR(16);
+    DECLARE v_buy_rel DECIMAL(18,4);
+    DECLARE v_new_buy_bal DECIMAL(18,4);
+
+    DECLARE v_new_sell_filled DECIMAL(18,4);
+    DECLARE v_new_sell_avg DECIMAL(14,4);
+    DECLARE v_new_sell_status VARCHAR(16);
+    DECLARE v_new_sell_bal DECIMAL(18,4);
+    DECLARE v_realized_delta DECIMAL(18,4);
+
+    DECLARE v_dummy_id BIGINT UNSIGNED;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    IF p_buy_order_id IS NULL AND p_sell_order_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'At least one side order_id must be provided';
+    END IF;
+    IF p_price IS NULL OR p_price <= 0 OR p_qty IS NULL OR p_qty <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Trade price and quantity must be positive';
+    END IF;
+
+    SET v_notional = ROUND(p_price * p_qty, 4);
+
+    START TRANSACTION;
+    IF p_buy_order_id IS NOT NULL THEN
+        SELECT user_id, stock_id INTO v_buyer_uid, v_buy_stock_id
+          FROM orders WHERE order_id = p_buy_order_id LIMIT 1;
+        IF v_buyer_uid IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Buy order not found';
+        END IF;
+        SELECT portfolio_id INTO v_buy_port_id FROM portfolios WHERE user_id = v_buyer_uid LIMIT 1;
+        INSERT IGNORE INTO holdings (portfolio_id, stock_id, quantity, reserved_quantity, avg_buy_price, realized_pnl)
+        VALUES (v_buy_port_id, v_buy_stock_id, 0.0000, 0.0000, 0.0000, 0.0000);
+    END IF;
+
+    IF p_sell_order_id IS NOT NULL THEN
+        SELECT user_id, stock_id INTO v_seller_uid, v_sell_stock_id
+          FROM orders WHERE order_id = p_sell_order_id LIMIT 1;
+        IF v_seller_uid IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Sell order not found';
+        END IF;
+        SELECT portfolio_id INTO v_sell_port_id FROM portfolios WHERE user_id = v_seller_uid LIMIT 1;
+    END IF;
+
+    IF v_buy_stock_id IS NOT NULL AND v_sell_stock_id IS NOT NULL AND v_buy_stock_id <> v_sell_stock_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Buy and sell orders belong to different stocks';
+    END IF;
+    SET v_stock_id = COALESCE(v_buy_stock_id, v_sell_stock_id);
+
+    -- 1. Lock wallets in deterministic user_id order
+    IF v_buyer_uid IS NOT NULL AND v_seller_uid IS NOT NULL THEN
+        IF v_buyer_uid < v_seller_uid THEN
+            SELECT wallet_id, balance, reserved_balance INTO v_buy_wallet_id, v_buy_balance, v_buy_reserved
+              FROM wallets WHERE user_id = v_buyer_uid FOR UPDATE;
+            SELECT wallet_id, balance INTO v_sell_wallet_id, v_sell_balance
+              FROM wallets WHERE user_id = v_seller_uid FOR UPDATE;
+        ELSEIF v_seller_uid < v_buyer_uid THEN
+            SELECT wallet_id, balance INTO v_sell_wallet_id, v_sell_balance
+              FROM wallets WHERE user_id = v_seller_uid FOR UPDATE;
+            SELECT wallet_id, balance, reserved_balance INTO v_buy_wallet_id, v_buy_balance, v_buy_reserved
+              FROM wallets WHERE user_id = v_buyer_uid FOR UPDATE;
+        ELSE
+            SELECT wallet_id, balance, reserved_balance INTO v_buy_wallet_id, v_buy_balance, v_buy_reserved
+              FROM wallets WHERE user_id = v_buyer_uid FOR UPDATE;
+            SET v_sell_wallet_id = v_buy_wallet_id;
+            SET v_sell_balance = v_buy_balance;
+        END IF;
+    ELSEIF v_buyer_uid IS NOT NULL THEN
+        SELECT wallet_id, balance, reserved_balance INTO v_buy_wallet_id, v_buy_balance, v_buy_reserved
+          FROM wallets WHERE user_id = v_buyer_uid FOR UPDATE;
+    ELSE
+        SELECT wallet_id, balance INTO v_sell_wallet_id, v_sell_balance
+          FROM wallets WHERE user_id = v_seller_uid FOR UPDATE;
+    END IF;
+
+    -- 2. Lock holdings in deterministic portfolio_id order
+    IF v_buy_port_id IS NOT NULL AND v_sell_port_id IS NOT NULL THEN
+        IF v_buy_port_id < v_sell_port_id THEN
+            SELECT quantity, avg_buy_price INTO v_hold_buy_qty, v_hold_buy_avg
+              FROM holdings WHERE portfolio_id = v_buy_port_id AND stock_id = v_stock_id FOR UPDATE;
+            SELECT quantity, reserved_quantity, avg_buy_price INTO v_hold_sell_qty, v_hold_sell_res, v_hold_sell_avg
+              FROM holdings WHERE portfolio_id = v_sell_port_id AND stock_id = v_stock_id FOR UPDATE;
+        ELSEIF v_sell_port_id < v_buy_port_id THEN
+            SELECT quantity, reserved_quantity, avg_buy_price INTO v_hold_sell_qty, v_hold_sell_res, v_hold_sell_avg
+              FROM holdings WHERE portfolio_id = v_sell_port_id AND stock_id = v_stock_id FOR UPDATE;
+            SELECT quantity, avg_buy_price INTO v_hold_buy_qty, v_hold_buy_avg
+              FROM holdings WHERE portfolio_id = v_buy_port_id AND stock_id = v_stock_id FOR UPDATE;
+        ELSE
+            SELECT quantity, reserved_quantity, avg_buy_price INTO v_hold_sell_qty, v_hold_sell_res, v_hold_sell_avg
+              FROM holdings WHERE portfolio_id = v_buy_port_id AND stock_id = v_stock_id FOR UPDATE;
+            SET v_hold_buy_qty = v_hold_sell_qty;
+            SET v_hold_buy_avg = v_hold_sell_avg;
+        END IF;
+    ELSEIF v_buy_port_id IS NOT NULL THEN
+        SELECT quantity, avg_buy_price INTO v_hold_buy_qty, v_hold_buy_avg
+          FROM holdings WHERE portfolio_id = v_buy_port_id AND stock_id = v_stock_id FOR UPDATE;
+    ELSE
+        SELECT quantity, reserved_quantity, avg_buy_price INTO v_hold_sell_qty, v_hold_sell_res, v_hold_sell_avg
+          FROM holdings WHERE portfolio_id = v_sell_port_id AND stock_id = v_stock_id FOR UPDATE;
+    END IF;
+
+    -- 3. Lock orders in deterministic order_id order
+    IF p_buy_order_id IS NOT NULL AND p_sell_order_id IS NOT NULL THEN
+        IF p_buy_order_id < p_sell_order_id THEN
+            SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+              INTO v_buy_qty, v_buy_filled, v_buy_avg, v_buy_status, v_buy_res_amt
+              FROM orders WHERE order_id = p_buy_order_id FOR UPDATE;
+            SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+              INTO v_sell_qty, v_sell_filled, v_sell_avg, v_sell_status, v_sell_res_amt
+              FROM orders WHERE order_id = p_sell_order_id FOR UPDATE;
+        ELSE
+            SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+              INTO v_sell_qty, v_sell_filled, v_sell_avg, v_sell_status, v_sell_res_amt
+              FROM orders WHERE order_id = p_sell_order_id FOR UPDATE;
+            SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+              INTO v_buy_qty, v_buy_filled, v_buy_avg, v_buy_status, v_buy_res_amt
+              FROM orders WHERE order_id = p_buy_order_id FOR UPDATE;
+        END IF;
+    ELSEIF p_buy_order_id IS NOT NULL THEN
+        SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+          INTO v_buy_qty, v_buy_filled, v_buy_avg, v_buy_status, v_buy_res_amt
+          FROM orders WHERE order_id = p_buy_order_id FOR UPDATE;
+    ELSE
+        SELECT quantity, filled_quantity, avg_fill_price, status, reserved_amount
+          INTO v_sell_qty, v_sell_filled, v_sell_avg, v_sell_status, v_sell_res_amt
+          FROM orders WHERE order_id = p_sell_order_id FOR UPDATE;
+    END IF;
+
+    -- Validate order fillability
+    IF p_buy_order_id IS NOT NULL THEN
+        IF v_buy_status NOT IN ('PENDING', 'PARTIAL') OR (v_buy_qty - v_buy_filled) < p_qty THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Buy order not fillable for requested quantity';
+        END IF;
+        IF v_buy_balance < v_notional THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Buyer wallet balance insufficient at settlement';
+        END IF;
+    END IF;
+
+    IF p_sell_order_id IS NOT NULL THEN
+        IF v_sell_status NOT IN ('PENDING', 'PARTIAL') OR (v_sell_qty - v_sell_filled) < p_qty THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Sell order not fillable for requested quantity';
+        END IF;
+        IF v_hold_sell_qty < p_qty THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Seller holdings insufficient at settlement';
+        END IF;
+    END IF;
+
+    -- Record trade (trg_trades_after_insert updates stock current_price and candles)
+    INSERT INTO trades (
+        stock_id, run_id, buy_order_id, sell_order_id,
+        buyer_user_id, seller_user_id, price, quantity, sim_ts_ns
+    )
+    VALUES (
+        v_stock_id, p_run_id, p_buy_order_id, p_sell_order_id,
+        v_buyer_uid, v_seller_uid, p_price, p_qty, p_sim_ts_ns
+    );
+    SET v_trade_id = LAST_INSERT_ID();
+
+    -- Settle BUY side
+    IF p_buy_order_id IS NOT NULL THEN
+        SET v_new_buy_filled = v_buy_filled + p_qty;
+        SET v_new_buy_avg = fn_new_avg_price(v_buy_filled, COALESCE(v_buy_avg, 0), p_qty, p_price);
+        SET v_new_buy_status = IF(v_new_buy_filled >= v_buy_qty, 'FILLED', 'PARTIAL');
+
+        IF v_new_buy_status = 'FILLED' THEN
+            SET v_buy_rel = v_buy_res_amt;
+        ELSE
+            SET v_buy_rel = LEAST(v_buy_res_amt, ROUND(v_buy_res_amt * (p_qty / (v_buy_qty - v_buy_filled)), 4));
+        END IF;
+
+        SET v_new_buy_bal = v_buy_balance - v_notional;
+        UPDATE wallets
+           SET balance = v_new_buy_bal,
+               reserved_balance = LEAST(v_new_buy_bal, GREATEST(0.0000, reserved_balance - v_buy_rel))
+         WHERE wallet_id = v_buy_wallet_id;
+
+        INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, trade_id, description)
+        VALUES (
+            v_buy_wallet_id, 'BUY_DEBIT', -v_notional, v_new_buy_bal, p_buy_order_id, v_trade_id,
+            CONCAT('Bought ', p_qty, ' @ ', p_price)
+        );
+
+        UPDATE holdings
+           SET avg_buy_price = fn_new_avg_price(v_hold_buy_qty, v_hold_buy_avg, p_qty, p_price),
+               quantity = v_hold_buy_qty + p_qty
+         WHERE portfolio_id = v_buy_port_id AND stock_id = v_stock_id;
+
+        UPDATE orders
+           SET filled_quantity = v_new_buy_filled,
+               avg_fill_price = v_new_buy_avg,
+               reserved_amount = v_buy_res_amt - v_buy_rel,
+               status = v_new_buy_status
+         WHERE order_id = p_buy_order_id;
+    END IF;
+
+    -- Settle SELL side (refresh wallet/holding if self-trade)
+    IF p_sell_order_id IS NOT NULL THEN
+        IF v_buyer_uid IS NOT NULL AND v_buyer_uid = v_seller_uid THEN
+            SELECT balance INTO v_sell_balance FROM wallets WHERE wallet_id = v_sell_wallet_id;
+            SELECT quantity, reserved_quantity, avg_buy_price
+              INTO v_hold_sell_qty, v_hold_sell_res, v_hold_sell_avg
+              FROM holdings WHERE portfolio_id = v_sell_port_id AND stock_id = v_stock_id;
+        END IF;
+
+        SET v_new_sell_filled = v_sell_filled + p_qty;
+        SET v_new_sell_avg = fn_new_avg_price(v_sell_filled, COALESCE(v_sell_avg, 0), p_qty, p_price);
+        SET v_new_sell_status = IF(v_new_sell_filled >= v_sell_qty, 'FILLED', 'PARTIAL');
+        SET v_realized_delta = ROUND((p_price - v_hold_sell_avg) * p_qty, 4);
+
+        UPDATE holdings
+           SET quantity = v_hold_sell_qty - p_qty,
+               reserved_quantity = GREATEST(0.0000, v_hold_sell_res - p_qty),
+               realized_pnl = realized_pnl + v_realized_delta
+         WHERE portfolio_id = v_sell_port_id AND stock_id = v_stock_id;
+
+        SET v_new_sell_bal = v_sell_balance + v_notional;
+        UPDATE wallets
+           SET balance = v_new_sell_bal
+         WHERE wallet_id = v_sell_wallet_id;
+
+        INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, order_id, trade_id, description)
+        VALUES (
+            v_sell_wallet_id, 'SELL_CREDIT', v_notional, v_new_sell_bal, p_sell_order_id, v_trade_id,
+            CONCAT('Sold ', p_qty, ' @ ', p_price)
+        );
+
+        UPDATE orders
+           SET filled_quantity = v_new_sell_filled,
+               avg_fill_price = v_new_sell_avg,
+               reserved_amount = IF(v_new_sell_status = 'FILLED', 0.0000, GREATEST(0.0000, v_sell_res_amt - p_qty)),
+               status = v_new_sell_status
+         WHERE order_id = p_sell_order_id;
+    END IF;
+
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_execute_market_fill$$
+CREATE PROCEDURE sp_execute_market_fill(IN p_order_id BIGINT UNSIGNED)
+BEGIN
+    DECLARE v_stock_id BIGINT UNSIGNED;
+    DECLARE v_side VARCHAR(8);
+    DECLARE v_qty DECIMAL(18,4);
+    DECLARE v_filled DECIMAL(18,4);
+    DECLARE v_status VARCHAR(16);
+    DECLARE v_curr_price DECIMAL(14,4);
+    DECLARE v_rem DECIMAL(18,4);
+
+    SELECT stock_id, side, quantity, filled_quantity, status
+      INTO v_stock_id, v_side, v_qty, v_filled, v_status
+      FROM orders
+     WHERE order_id = p_order_id
+     LIMIT 1;
+
+    IF v_stock_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order not found for market fill';
+    END IF;
+    IF v_status NOT IN ('PENDING', 'PARTIAL') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Order is not open';
+    END IF;
+
+    SELECT current_price INTO v_curr_price FROM stocks WHERE stock_id = v_stock_id LIMIT 1;
+    SET v_rem = v_qty - v_filled;
+
+    IF v_side = 'BUY' THEN
+        CALL sp_execute_trade(p_order_id, NULL, v_curr_price, v_rem, NULL, NULL);
+    ELSE
+        CALL sp_execute_trade(NULL, p_order_id, v_curr_price, v_rem, NULL, NULL);
+    END IF;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_portfolio_report$$
+CREATE PROCEDURE sp_portfolio_report(IN p_user_id BIGINT UNSIGNED)
+BEGIN
+    SELECT * FROM v_user_portfolio_summary WHERE user_id = p_user_id;
+    SELECT * FROM v_portfolio_holdings WHERE user_id = p_user_id ORDER BY market_value DESC;
+    SELECT
+        sector_name,
+        ROUND(SUM(market_value), 4) AS sector_value
+      FROM v_portfolio_holdings
+     WHERE user_id = p_user_id
+     GROUP BY sector_name
+     ORDER BY sector_value DESC;
 END$$
 
 DELIMITER ;

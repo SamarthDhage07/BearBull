@@ -11,9 +11,12 @@ from db.config import get_settings
 from db.feed import PriceFeedAdapter
 from db.migrate import apply_migrations, ensure_database_exists
 from db.pool import db_manager
+from db.repo.trading import check_feed_limit_orders
 from db.routers.auth import router as auth_router
 from db.routers.market import router as market_router
 from db.routers.ops import router as db_ops_router
+from db.routers.orders import router as orders_router
+from db.routers.portfolio import router as portfolio_router
 from db.routers.wallet import router as wallet_router
 from db.sink import PersistenceSink
 
@@ -26,6 +29,8 @@ def register_db_layer(app: FastAPI) -> None:
     app.include_router(auth_router)
     app.include_router(wallet_router)
     app.include_router(market_router)
+    app.include_router(orders_router)
+    app.include_router(portfolio_router)
 
     prev_lifespan = app.router.lifespan_context
 
@@ -54,7 +59,11 @@ def register_db_layer(app: FastAPI) -> None:
                     db_manager.sink = sink  # type: ignore[attr-defined]
 
                     if settings.feed_enabled:
-                        feed = PriceFeedAdapter(db_manager, sink)
+                        feed = PriceFeedAdapter(
+                            db_manager,
+                            sink,
+                            on_price_update=lambda sid, price: check_feed_limit_orders(db_manager, sid, price),
+                        )
                         feed.start(interval_ms=settings.feed_interval_ms)
                         db_manager.feed = feed  # type: ignore[attr-defined]
             except Exception as exc:
