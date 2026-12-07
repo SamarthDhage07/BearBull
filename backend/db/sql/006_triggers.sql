@@ -1,5 +1,5 @@
 -- 006_triggers.sql
--- Triggers enforcing business invariants, automated provisioning, and audit logging
+-- Triggers enforcing business invariants, automated provisioning, circuit breakers, and audit logging
 
 DELIMITER $$
 
@@ -82,6 +82,40 @@ BEGIN
         JSON_OBJECT('balance', OLD.balance, 'reserved_balance', OLD.reserved_balance),
         JSON_OBJECT('balance', NEW.balance, 'reserved_balance', NEW.reserved_balance)
     );
+END$$
+
+DROP TRIGGER IF EXISTS trg_stocks_after_update$$
+CREATE TRIGGER trg_stocks_after_update
+AFTER UPDATE ON stocks
+FOR EACH ROW
+BEGIN
+    DECLARE v_threshold DECIMAL(10,4) DEFAULT 10.0000;
+    DECLARE v_thresh_raw VARCHAR(255);
+    DECLARE v_old_pct DECIMAL(12,4) DEFAULT 0.0000;
+    DECLARE v_new_pct DECIMAL(12,4) DEFAULT 0.0000;
+
+    IF NEW.prev_close > 0 AND NEW.current_price <> OLD.current_price THEN
+        SELECT config_value INTO v_thresh_raw
+          FROM app_config
+         WHERE config_key = 'CIRCUIT_BREAKER_PCT'
+         LIMIT 1;
+        IF v_thresh_raw IS NOT NULL THEN
+            SET v_threshold = CAST(v_thresh_raw AS DECIMAL(10,4));
+        END IF;
+
+        SET v_old_pct = ABS(OLD.current_price - OLD.prev_close) / OLD.prev_close * 100.0;
+        SET v_new_pct = ABS(NEW.current_price - NEW.prev_close) / NEW.prev_close * 100.0;
+
+        IF v_new_pct >= v_threshold AND v_old_pct < v_threshold THEN
+            INSERT INTO market_events (stock_id, event_type, magnitude, details)
+            VALUES (
+                NEW.stock_id,
+                'CIRCUIT_BREAKER',
+                ROUND(v_new_pct, 4),
+                CONCAT('Price moved ', ROUND(v_new_pct, 2), '% vs prev_close (threshold ', ROUND(v_threshold, 2), '%)')
+            );
+        END IF;
+    END IF;
 END$$
 
 DELIMITER ;

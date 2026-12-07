@@ -1,5 +1,5 @@
 -- 005_procedures.sql
--- Stored procedures for user registration, wallet operations, trading, and analytics
+-- Stored procedures for user registration, wallet operations, candles, trading, and analytics
 
 DELIMITER $$
 
@@ -125,6 +125,80 @@ BEGIN
 
     INSERT INTO wallet_transactions (wallet_id, txn_type, amount, balance_after, description)
     VALUES (v_wallet_id, 'WITHDRAWAL', -p_amount, v_new_balance, COALESCE(p_description, 'Cash withdrawal'));
+    COMMIT;
+END$$
+
+DROP PROCEDURE IF EXISTS sp_upsert_candle$$
+CREATE PROCEDURE sp_upsert_candle(
+    IN p_stock_id BIGINT UNSIGNED,
+    IN p_run_id BIGINT UNSIGNED,
+    IN p_interval_type VARCHAR(8),
+    IN p_bucket_start DATETIME(6),
+    IN p_sim_ts_ns BIGINT,
+    IN p_open DECIMAL(14,4),
+    IN p_high DECIMAL(14,4),
+    IN p_low DECIMAL(14,4),
+    IN p_close DECIMAL(14,4),
+    IN p_volume DECIMAL(18,4),
+    IN p_trade_count INT UNSIGNED
+)
+BEGIN
+    INSERT INTO stock_price_history (
+        stock_id, run_id, interval_type, bucket_start, sim_ts_ns,
+        open, high, low, close, volume, trade_count
+    )
+    VALUES (
+        p_stock_id, p_run_id, p_interval_type, p_bucket_start, p_sim_ts_ns,
+        p_open, p_high, p_low, p_close, COALESCE(p_volume, 0.0000), COALESCE(p_trade_count, 0)
+    )
+    ON DUPLICATE KEY UPDATE
+        high = GREATEST(high, VALUES(high)),
+        low = LEAST(low, VALUES(low)),
+        close = VALUES(close),
+        volume = volume + VALUES(volume),
+        trade_count = trade_count + VALUES(trade_count),
+        sim_ts_ns = COALESCE(VALUES(sim_ts_ns), sim_ts_ns);
+END$$
+
+DROP PROCEDURE IF EXISTS sp_record_price_tick$$
+CREATE PROCEDURE sp_record_price_tick(
+    IN p_stock_id BIGINT UNSIGNED,
+    IN p_run_id BIGINT UNSIGNED,
+    IN p_price DECIMAL(14,4),
+    IN p_qty DECIMAL(18,4),
+    IN p_executed_at DATETIME(6),
+    IN p_sim_ts_ns BIGINT
+)
+BEGIN
+    DECLARE v_ts DATETIME(6);
+    DECLARE v_bucket_1m DATETIME(6);
+    DECLARE v_bucket_1d DATETIME(6);
+    DECLARE v_vol DECIMAL(18,4);
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    IF p_price IS NULL OR p_price <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Tick price must be positive';
+    END IF;
+
+    SET v_ts = COALESCE(p_executed_at, UTC_TIMESTAMP(6));
+    SET v_bucket_1m = STR_TO_DATE(DATE_FORMAT(v_ts, '%Y-%m-%d %H:%i:00'), '%Y-%m-%d %H:%i:%s');
+    SET v_bucket_1d = CAST(DATE(v_ts) AS DATETIME(6));
+    SET v_vol = COALESCE(p_qty, 0.0000);
+
+    START TRANSACTION;
+    UPDATE stocks
+       SET current_price = p_price,
+           day_high = GREATEST(day_high, p_price),
+           day_low = LEAST(day_low, p_price),
+           day_volume = day_volume + v_vol
+     WHERE stock_id = p_stock_id;
+
+    CALL sp_upsert_candle(p_stock_id, p_run_id, '1M', v_bucket_1m, p_sim_ts_ns, p_price, p_price, p_price, p_price, v_vol, 1);
+    CALL sp_upsert_candle(p_stock_id, p_run_id, '1D', v_bucket_1d, p_sim_ts_ns, p_price, p_price, p_price, p_price, v_vol, 1);
     COMMIT;
 END$$
 
