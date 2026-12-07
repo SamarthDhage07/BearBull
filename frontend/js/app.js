@@ -13,10 +13,13 @@
   const causal = new window.CausalGraphViewer();
 
   let activeView = 'view-home';
+  const viewSwitchListeners = [];
   const API_URL = (window.location.protocol === 'file:') ? 'http://localhost:8000' : window.location.origin;
 
   window.BearBullApp = {
     switchView: switchView,
+    onViewSwitch: (fn) => { if (typeof fn === 'function') viewSwitchListeners.push(fn); },
+    registerCommands: null,
     sim: sim,
     charts: charts,
     archetypes: archetypes
@@ -98,6 +101,7 @@
     } else if (viewId === 'view-agents') {
       archetypes.renderAgentLeaderboard('agentTableBody', sim.agents);
     }
+    viewSwitchListeners.forEach(fn => { try { fn(viewId); } catch (_) {} });
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -351,6 +355,13 @@
       });
       renderCmdList(commands);
     }
+
+    window.BearBullApp.registerCommands = (extra) => {
+      if (Array.isArray(extra)) {
+        commands.push(...extra);
+        if (list) renderCmdList(commands);
+      }
+    };
 
     function renderCmdList(items) {
       list.innerHTML = items.map(c => `

@@ -13,6 +13,7 @@
   <!-- Stylesheets -->
   <link rel="stylesheet" href="css/terminal.css">
   <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/db_views.css">
 </head>
 <body>
 
@@ -109,11 +110,24 @@
         </div>
       </div>
 
+      <button class="obys-menu-item" data-target="view-markets" onclick="window.BearBullApp.switchView('view-markets')">Markets</button>
+      <button class="obys-menu-item" data-target="view-portfolio" onclick="window.BearBullApp.switchView('view-portfolio')">Portfolio</button>
+      <button class="obys-menu-item" data-target="view-wallet" onclick="window.BearBullApp.switchView('view-wallet')">Wallet</button>
+      <button class="obys-menu-item" data-target="view-orders" onclick="window.BearBullApp.switchView('view-orders')">Orders</button>
+      <button class="obys-menu-item" data-target="view-analytics" onclick="window.BearBullApp.switchView('view-analytics')">Analytics</button>
+      <button class="obys-menu-item admin-only-nav db-hidden" data-target="view-admin" onclick="window.BearBullApp.switchView('view-admin')">Admin</button>
       <button class="obys-menu-item" onclick="window.BearBullApp.switchView('view-report')">Report</button>
     </nav>
 
     <!-- Right Nav Actions -->
     <div class="obys-nav-actions">
+      <div class="status-pill-group">
+        <span class="status-badge-pill" id="backendBadge" title="Backend API status"><span class="status-dot"></span> STANDALONE</span>
+        <span class="status-badge-pill" id="dbBadge" title="MySQL Database status"><span class="status-dot"></span> DB: OFF</span>
+      </div>
+      <button class="btn-obys" id="userAuthChip" style="padding:8px 14px;font-family:var(--font-mono);font-size:11px;" onclick="window.BearBullDB && window.BearBullDB.openAuthModal('login')">
+        Sign In
+      </button>
       <!-- Orb Cursor Toggle Button -->
       <button class="btn-obys" id="btnToggleOrb" style="padding:8px 14px;font-family:var(--font-mono);font-size:11px;" title="Toggle 3D Floating Cursor Orb">
         🟢 ORB: ON
@@ -462,6 +476,11 @@
                 <button class="btn-obys" style="width:100%;font-size:11px;padding:10px;" data-shock="volatility_spike">🌊 Volatility Surge</button>
                 <button class="btn-obys" style="width:100%;font-size:11px;padding:10px;color:var(--acid-green);" data-shock="positive_news">📈 Earnings Leap</button>
               </div>
+
+              <div style="font-family:var(--font-display);font-size:11px;font-weight:800;color:var(--acid-cyan);text-transform:uppercase;letter-spacing:0.1em;margin:22px 0 10px;padding-top:16px;border-top:1px solid var(--border-line);">
+                Human Trade Ticket (BBX)
+              </div>
+              <div id="liveMarketOrderTicket"></div>
             </div>
           </div>
 
@@ -708,7 +727,140 @@
       </div>
     </section>
 
+    <!-- ========================================================= -->
+    <!-- 8. MARKETS DASHBOARD (MYSQL DBMS)                         -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-markets">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">08 // EQUITY MARKETS & ORDER TICKET</div>
+            <h2 class="section-title-bold">MARKETS DASHBOARD</h2>
+          </div>
+          <button class="btn-obys btn-obys-primary" onclick="window.BearBullApp.switchView('view-portfolio')">My Portfolio →</button>
+        </div>
+        <div id="marketsContent"></div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- 9. WALLET & LEDGER (MYSQL DBMS)                           -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-wallet">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">09 // VIRTUAL INR WALLET & LEDGER</div>
+            <h2 class="section-title-bold">WALLET & STATEMENT</h2>
+          </div>
+        </div>
+        <div id="walletContent"></div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- 10. PORTFOLIO & P&L (MYSQL DBMS)                          -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-portfolio">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">10 // HOLDINGS, P&L & ALLOCATION</div>
+            <h2 class="section-title-bold">PORTFOLIO & P&L</h2>
+          </div>
+          <button class="btn-obys btn-obys-acid" onclick="window.BearBullApp.switchView('view-markets')">Trade Stocks →</button>
+        </div>
+        <div id="portfolioContent"></div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- 11. ORDERS & TRANSACTIONS (MYSQL DBMS)                    -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-orders">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">11 // ORDER MANAGEMENT & EXECUTION TAPE</div>
+            <h2 class="section-title-bold">ORDERS & TRANSACTIONS</h2>
+          </div>
+        </div>
+        <div id="ordersContent"></div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- 12. ANALYTICS & LEADERBOARDS (MYSQL DBMS)                 -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-analytics">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">12 // SQL ANALYTICS & RANKINGS</div>
+            <h2 class="section-title-bold">LEADERBOARDS & SMA</h2>
+          </div>
+        </div>
+        <div id="analyticsContent"></div>
+      </div>
+    </section>
+
+    <!-- ========================================================= -->
+    <!-- 13. ADMIN CONSOLE (ADMIN ROLE ONLY)                       -->
+    <!-- ========================================================= -->
+    <section class="app-view" id="view-admin">
+      <div class="obys-section">
+        <div class="section-head-bar">
+          <div>
+            <div class="section-index-num">13 // EXCHANGE OPERATIONS & DIVIDENDS</div>
+            <h2 class="section-title-bold">ADMIN CONSOLE</h2>
+          </div>
+        </div>
+        <div id="adminContent"></div>
+      </div>
+    </section>
+
   </main>
+
+  <!-- ================= AUTH MODAL (LOGIN / REGISTER) ================= -->
+  <div class="modal-overlay" id="authModal">
+    <div class="db-modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
+        <div style="font-family:var(--font-display);font-size:18px;font-weight:900;text-transform:uppercase;">BearBull Account</div>
+        <button class="btn-obys" style="padding:5px 12px;" onclick="window.BearBullDB.closeAuthModal()">✕</button>
+      </div>
+
+      <div id="authFormWrap">
+        <div class="db-seg-group" style="margin-bottom:16px;">
+          <button type="button" id="tabAuthLogin" class="db-seg-btn active-buy" onclick="window.BearBullDB.setAuthMode('login')">Sign In</button>
+          <button type="button" id="tabAuthRegister" class="db-seg-btn" onclick="window.BearBullDB.setAuthMode('register')">Register</button>
+        </div>
+        <form id="authForm">
+          <div class="db-form-row">
+            <label>Username</label>
+            <input id="authUsername" class="db-input" required placeholder="trader1">
+          </div>
+          <div class="db-form-row db-hidden" id="authEmailRow">
+            <label>Email</label>
+            <input id="authEmail" type="email" class="db-input" placeholder="you@bearbull.in">
+          </div>
+          <div class="db-form-row">
+            <label>Password</label>
+            <input id="authPassword" type="password" class="db-input" required placeholder="••••••••">
+          </div>
+          <button type="submit" id="btnAuthSubmit" class="btn-obys btn-obys-acid" style="width:100%;">Sign In →</button>
+          <div id="authModalMsg" class="db-msg-box"></div>
+        </form>
+        <div style="margin-top:14px;font-family:var(--font-mono);font-size:11px;color:var(--text-muted);line-height:1.45;">
+          Demo accounts (when seeded): <code>trader1</code> / <code>Trader@12345</code> · <code>admin</code> / <code>Admin@12345</code>
+        </div>
+      </div>
+
+      <div id="authSignedWrap" class="db-hidden">
+        <div id="authSignedInfo" style="font-family:var(--font-mono);font-size:13px;line-height:1.8;margin-bottom:18px;"></div>
+        <button type="button" class="btn-obys" style="width:100%;border-color:var(--acid-red);color:var(--acid-red);" onclick="window.BearBullDB.logoutUser()">Sign Out</button>
+      </div>
+    </div>
+  </div>
 
 
 
@@ -731,5 +883,6 @@
   <script src="js/causal_graph.js"></script>
   <script src="js/report_gen.js"></script>
   <script src="js/app.js"></script>
+  <script src="js/db_terminal.js"></script>
 </body>
 </html>

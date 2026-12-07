@@ -1,0 +1,283 @@
+/* =====================================================================
+   BearBull DBMS Views — Editorial Charcoal & Acid Neon Additions
+   ===================================================================== */
+
+.status-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-badge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 100px;
+  border: 1px solid var(--border-line);
+  background: rgba(255, 255, 255, 0.03);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.status-badge-pill .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #666;
+  display: inline-block;
+}
+
+.status-badge-pill.online {
+  color: var(--acid-green);
+  border-color: rgba(37, 242, 132, 0.45);
+}
+.status-badge-pill.online .status-dot {
+  background: var(--acid-green);
+  box-shadow: 0 0 8px var(--acid-green);
+}
+
+.status-badge-pill.warn {
+  color: var(--acid-amber);
+  border-color: rgba(255, 183, 0, 0.45);
+}
+.status-badge-pill.warn .status-dot {
+  background: var(--acid-amber);
+}
+
+.db-empty-banner {
+  background: rgba(255, 183, 0, 0.07);
+  border: 1px dashed rgba(255, 183, 0, 0.45);
+  border-radius: 6px;
+  padding: 36px 28px;
+  text-align: center;
+  font-family: var(--font-mono);
+  margin: 16px 0;
+}
+.db-empty-banner h3 {
+  font-family: var(--font-display);
+  font-size: 20px;
+  color: var(--acid-amber);
+  margin-bottom: 10px;
+  text-transform: uppercase;
+}
+.db-empty-banner p {
+  color: var(--text-muted);
+  font-size: 13px;
+  max-width: 620px;
+  margin: 0 auto 16px;
+}
+
+.db-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 18px;
+  margin-bottom: 28px;
+}
+
+.db-kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-line);
+  border-radius: 4px;
+  padding: 20px 22px;
+}
+.db-kpi-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin-bottom: 8px;
+}
+.db-kpi-val {
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 800;
+  color: var(--text-pure);
+}
+
+.db-split-2 {
+  display: grid;
+  grid-template-columns: 1.35fr 0.85fr;
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 1050px) {
+  .db-split-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.db-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-line);
+  border-radius: 4px;
+  padding: 22px;
+  margin-bottom: 24px;
+}
+
+.db-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-line);
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.db-panel-title {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.db-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.db-form-row label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+.db-input, .db-select {
+  background: #181818;
+  border: 1px solid var(--border-line);
+  color: var(--text-pure);
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  width: 100%;
+}
+.db-input:focus, .db-select:focus {
+  outline: none;
+  border-color: var(--acid-green);
+}
+
+.db-seg-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.db-seg-btn {
+  padding: 10px;
+  border-radius: 4px;
+  border: 1px solid var(--border-line);
+  background: #1a1a1a;
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 12px;
+  cursor: pointer;
+  text-transform: uppercase;
+}
+.db-seg-btn.active-buy {
+  background: rgba(37, 242, 132, 0.18);
+  border-color: var(--acid-green);
+  color: var(--acid-green);
+}
+.db-seg-btn.active-sell {
+  background: rgba(255, 56, 92, 0.18);
+  border-color: var(--acid-red);
+  color: var(--acid-red);
+}
+.db-seg-btn.active-cyan {
+  background: rgba(0, 229, 255, 0.15);
+  border-color: var(--acid-cyan);
+  color: var(--acid-cyan);
+}
+
+.db-msg-box {
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  margin-top: 10px;
+  display: none;
+}
+.db-msg-box.ok {
+  display: block;
+  background: rgba(37, 242, 132, 0.12);
+  border: 1px solid var(--acid-green);
+  color: var(--acid-green);
+}
+.db-msg-box.err {
+  display: block;
+  background: rgba(255, 56, 92, 0.12);
+  border: 1px solid var(--acid-red);
+  color: var(--acid-red);
+}
+
+.db-table-wrap {
+  overflow-x: auto;
+}
+.db-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.db-table th {
+  text-align: left;
+  padding: 12px 14px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border-strong);
+}
+.db-table td {
+  padding: 11px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.db-table tr:hover td {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.db-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  background: rgba(255, 255, 255, 0.08);
+}
+.db-pill.green { background: rgba(37, 242, 132, 0.15); color: var(--acid-green); }
+.db-pill.red { background: rgba(255, 56, 92, 0.15); color: var(--acid-red); }
+.db-pill.cyan { background: rgba(0, 229, 255, 0.15); color: var(--acid-cyan); }
+.db-pill.amber { background: rgba(255, 183, 0, 0.15); color: var(--acid-amber); }
+
+.db-modal-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  width: 440px;
+  max-width: 94vw;
+  border-radius: 6px;
+  padding: 28px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.75);
+}
+
+.db-pagination {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.db-hidden {
+  display: none !important;
+}
