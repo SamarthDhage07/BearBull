@@ -1,0 +1,79 @@
+{
+  "seed": 42,
+  "ticks": 500,
+  "symbol": "BBX",
+  "genome_hash": "b8e55ff3a96566d0",
+  "event_log_sha256_no_ts": "cb717c25d297e3786a62d3a125e5aaa4c30280e1832dd08a523d88a6bd5288e2",
+  "event_log_len": 500,
+  "trade_count": 1550,
+  "agents_count": 69,
+  "ws_message_types": [
+    "tick"
+  ],
+  "get_routes": {
+    "/api/health": {
+      "status_code": 200,
+      "body": {
+        "status": "online",
+        "system": "BearBull Electronic Trading Platform & Research Lab",
+        "version": "1.0.0-PRD",
+        "active_simulations": [
+          "baseline"
+        ]
+      }
+    },
+    "/api": {
+      "status_code": 200,
+      "body": {
+        "status": "online",
+        "system": "BearBull Electronic Trading Platform & Research Lab",
+        "version": "1.0.0-PRD",
+        "active_simulations": [
+          "baseline"
+        ]
+      }
+    },
+    "/api/v1/experiments/baseline": {
+      "status_code": 200,
+      "keys": [
+        "agents_count",
+        "fundamental",
+        "genome_hash",
+        "leaderboard",
+        "regime",
+        "run_id",
+        "snapshot",
+        "tick",
+        "total_ticks",
+        "trade_count"
+      ]
+    },
+    "/api/v1/ml/dataset?run_id=baseline": {
+      "status_code": 200,
+      "keys": [
+        "class_distribution",
+        "feature_names",
+        "features_preview",
+        "horizon_ticks",
+        "labels_preview",
+        "samples_count"
+      ]
+    },
+    "/api/v1/experiments/baseline/causal_dag?limit=5": {
+      "status_code": 200,
+      "keys": [
+        "dag_records",
+        "events_count",
+        "run_id"
+      ]
+    },
+    "/api/v1/experiments/baseline/report": {
+      "status_code": 500,
+      "note": "Existing bug in backend/api.py:277 (np.mean called without importing numpy)"
+    },
+    "/api/v1/experiments/baseline/events.jsonl": {
+      "status_code": 200,
+      "line_count": 500
+    }
+  }
+}
